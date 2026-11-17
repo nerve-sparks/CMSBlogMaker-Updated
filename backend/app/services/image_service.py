@@ -168,10 +168,23 @@ def _openai_size(aspect_ratio: str) -> str:
     }.get(aspect_ratio, "1024x1024")
 
 
-def _generate_openai_image(final_prompt: str, user_prompt: str, payload: dict) -> dict:
+def _emit(on_stage, stage: str, **info) -> None:
+    """Report a real generation step (preparing/generating/uploading) to the caller.
+    Never lets a reporting problem break the actual generation."""
+    if on_stage is None:
+        return
+    try:
+        on_stage(stage, info)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug(f"[IMAGE GENERATE] stage callback failed: {e}")
+
+
+def _generate_openai_image(final_prompt: str, user_prompt: str, payload: dict, on_stage=None, fallback: bool = False) -> dict:
     """Generate image using OpenAI gpt-image-1 and upload to GCS."""
     if openai_client is None:
         raise RuntimeError("OpenAI API key not configured.")
+
+    _emit(on_stage, "generating", model="gpt-image-1", fallback=fallback)
 
     size = _openai_size(payload.get("aspect_ratio", "1:1"))
     quality = payload.get("quality", "medium")  # gpt-image-1 uses low/medium/high
@@ -184,6 +197,7 @@ def _generate_openai_image(final_prompt: str, user_prompt: str, payload: dict) -
         n=1,
     )
 
+    _emit(on_stage, "uploading")
     item = response.data[0]
     if getattr(item, "b64_json", None):
         image_bytes = base64.b64decode(item.b64_json)
@@ -206,7 +220,10 @@ def _generate_openai_image(final_prompt: str, user_prompt: str, payload: dict) -
     }
 
 
-async def generate_cover_image(payload: dict) -> dict:
+async def generate_cover_image(payload: dict, on_stage=None) -> dict:
+    """Generate a blog image. `on_stage(stage, info)` (optional) is called from the
+    worker thread as each real step starts: preparing -> generating -> uploading."""
+    _emit(on_stage, "preparing")
     logger.warning(f"[IMAGE GENERATE] aspect_ratio={payload.get('aspect_ratio')} image_model={payload.get('image_model')} quality={payload.get('quality')}")
     user_prompt = payload.get("prompt", "").strip() or "A professional high-quality blog cover image."
 
@@ -223,7 +240,7 @@ async def generate_cover_image(payload: dict) -> dict:
     # --- User explicitly chose OpenAI ---
     if image_model == "openai":
         def run_openai():
-            return _generate_openai_image(final_prompt, user_prompt, payload)
+            return _generate_openai_image(final_prompt, user_prompt, payload, on_stage)
         return await asyncio.to_thread(run_openai)
 
     # --- Gemini (with gpt-image-1 fallback) ---
@@ -233,6 +250,7 @@ async def generate_cover_image(payload: dict) -> dict:
             aspect_ratio_str = payload.get("aspect_ratio", "1:1")
             model_name = settings.GEMINI_IMAGE_MODEL
             logger.info(f"Attempting to generate image with Gemini model: {model_name}")
+            _emit(on_stage, "generating", model=model_name, fallback=False)
 
             result = client.models.generate_content(
                 model=model_name,
@@ -250,6 +268,7 @@ async def generate_cover_image(payload: dict) -> dict:
             )
 
             if hasattr(result, "parts") and result.parts:
+                _emit(on_stage, "uploading")
                 for part in result.parts:
                     if hasattr(part, "inline_data") and part.inline_data is not None:
                         raw_bytes, ext = _prepare_image(part.inline_data.data, part.inline_data.mime_type)
@@ -271,7 +290,7 @@ async def generate_cover_image(payload: dict) -> dict:
         except Exception as e:
             logger.warning(f"Gemini image generation failed: {e}. Falling back to gpt-image-1.")
             try:
-                return _generate_openai_image(final_prompt, user_prompt, payload)
+                return _generate_openai_image(final_prompt, user_prompt, payload, on_stage, fallback=True)
             except Exception as openai_error:
                 raise RuntimeError(f"Gemini error: {e}. OpenAI error: {openai_error}")
 

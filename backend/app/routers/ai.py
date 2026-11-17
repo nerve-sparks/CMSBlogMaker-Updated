@@ -1,9 +1,12 @@
+import asyncio
+import json
 import logging
 import sys
 import os
 import requests as _requests
 from urllib.parse import urlparse, parse_qs
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
 
 from app.models.schemas import (
     TopicIdeasIn, TitlesIn, ImagePromptsIn, IntrosIn, OutlinesIn, 
@@ -229,6 +232,63 @@ async def image_generate(payload: ImageGenerateIn, user: dict = Depends(get_curr
     except Exception as e:
         logger.error(f"Image generation failed: {str(e)}", exc_info=True)
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@observe(name="api_image_generate", as_type="pipeline")
+async def _traced_image_generate(data: dict, on_stage) -> dict:
+    set_current_input_data(data)
+    return await generate_cover_image(data, on_stage=on_stage)
+
+
+@router.post("/image-generate/stream")
+async def image_generate_stream(payload: ImageGenerateIn, user: dict = Depends(get_current_user)):
+    """
+    Same as /image-generate, but streams the REAL steps as they happen, one JSON
+    object per line (NDJSON):
+      {"stage": "preparing"}
+      {"stage": "generating", "model": "...", "fallback": false}
+      {"stage": "uploading"}
+      {"stage": "done", "result": {"image_url": ..., "meta": {...}}}
+    or {"stage": "error", "detail": "..."} on failure.
+    The image APIs don't report progress mid-generation, so there is no percentage.
+    """
+    data = payload.model_dump()
+    data.pop("save_to_gallery", None)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def on_stage(stage: str, info: dict):
+        # Called from the worker thread — hand the event to the event loop safely.
+        loop.call_soon_threadsafe(queue.put_nowait, {"stage": stage, **info})
+
+    async def run():
+        try:
+            result = await _traced_image_generate(data, on_stage)
+            await queue.put({"stage": "done", "result": result})
+        except Exception as e:
+            logger.error(f"Image generation (stream) failed: {e}", exc_info=True)
+            await queue.put({"stage": "error", "detail": str(e)})
+
+    # Start inside the request context so tracing ContextVars carry over.
+    task = asyncio.create_task(run())
+
+    async def event_stream():
+        try:
+            while True:
+                event = await queue.get()
+                yield json.dumps(event, default=str) + "\n"
+                if event["stage"] in ("done", "error"):
+                    break
+        finally:
+            if not task.done():
+                task.cancel()  # client went away
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # Simple in-process transcript cache — avoids double Supadata calls within same session

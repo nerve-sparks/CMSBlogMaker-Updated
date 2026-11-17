@@ -355,6 +355,7 @@ async def list_public_blogs(
             "cover_image_url": cover_url,
             "intro": clean_intro,
             "author": b.author_name,
+            "author_url": meta.get("author_url", ""),
             "category": b.category_name or meta.get("focus_or_niche", ""),
             "published_at": content.get("admin_review", {}).get("reviewed_at"),
         })
@@ -415,6 +416,7 @@ async def list_public_blogs_by_author(
             "cover_image_url": cover_url,
             "intro": clean_intro,
             "author": b.author_name,
+            "author_url": meta.get("author_url", ""),
             "category": b.category_name or meta.get("focus_or_niche", ""),
             "published_at": content.get("admin_review", {}).get("reviewed_at"),
         })
@@ -461,6 +463,7 @@ async def get_public_blog(
         "title": render.get("title", "") or meta.get("title", ""),
         "cover_image_url": cover_url,
         "author": b.author_name,
+        "author_url": meta.get("author_url", ""),
         "category": b.category_name or meta.get("focus_or_niche", ""),
         "published_at": content.get("admin_review", {}).get("reviewed_at"),
         "content": content.get("final_blog", {}),

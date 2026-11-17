@@ -1,5 +1,5 @@
-from pydantic import BaseModel, EmailStr, Field
-from typing import List, Literal, Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from typing import Dict, List, Literal, Optional
 from datetime import datetime
 
 # ---------------- AUTH ----------------
@@ -85,6 +85,9 @@ class BlogMeta(BaseModel):
 
     youtube_url: str = ""
 
+    # Optional link to the author's profile/site, shown with the published blog.
+    author_url: str = ""
+
     selected_idea: str = ""
     title: str = ""
     intro_md: str = ""
@@ -93,6 +96,25 @@ class BlogMeta(BaseModel):
     image_prompt: str = ""
     cover_image_url: str = ""
     category_name: str = ""
+
+    # Images picked during creation (first one is the cover) and where the
+    # extra ones were placed. Without these, Pydantic silently dropped them
+    # on save and the editor had no record of the user's chosen images.
+    selected_images: List[str] = []
+    image_placements: Dict[str, str] = {}
+    model: Optional[str] = None  # LLM used to generate (shown as "Generated with")
+
+    @field_validator("author_url", mode="before")
+    @classmethod
+    def _normalize_author_url(cls, v):
+        v = (v or "").strip()
+        if not v:
+            return ""
+        if any(c.isspace() for c in v):
+            raise ValueError("Author URL must not contain spaces")
+        if not v.lower().startswith(("http://", "https://")):
+            v = "https://" + v
+        return v
 
 
 class AdminReview(BaseModel):
