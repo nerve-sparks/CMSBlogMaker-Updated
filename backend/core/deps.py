@@ -70,13 +70,20 @@ async def get_current_user(authorization: str = Header(default="")):
             token,
             public_key,
             algorithms=["RS256"],
-            issuer=settings.JWT_ISSUER,
-            audience=settings.JWT_AUDIENCE
+            issuer=settings.JWT_ISSUERS,
+            audience=settings.JWT_AUDIENCE,
+            # PyJWT rejects a token whose iat is even a second in the future;
+            # a fresh token from a gateway whose clock runs slightly ahead would
+            # fail. Same tolerance the gateway itself uses.
+            leeway=30,
         )
         
-        # CMS admin status is granted solely via the per-agent admin list.
+        # CMS admin: granted per agent ("cms_admin" in agent_admin_list) or by
+        # the gateway's cms:admin / cms:* scope — its migration to the
+        # admin/member + scopes model turned the old cms_admin role into that.
         agent_admin_list = payload.get("agent_admin_list") or []
-        is_cms_admin = "cms_admin" in agent_admin_list
+        scopes = str(payload.get("scope") or "").split()
+        is_cms_admin = "cms_admin" in agent_admin_list or "cms:admin" in scopes or "cms:*" in scopes
 
         # Extract the required context directly from the verified payload
         user_data = {

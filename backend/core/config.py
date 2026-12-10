@@ -16,8 +16,15 @@ class Settings:
     
     # --- Auth Gateway Settings ---
     AUTH_JWKS_URL: str = os.getenv("AUTH_JWKS_URL", "https://auth.nervesparks.com/api/v1/auth/.well-known/jwks.json")
-    JWT_ISSUER: str = os.getenv("JWT_ISSUER", "auth-gateway")
+    # Accepted `iss` values, comma-separated. The gateway now signs tokens with
+    # its public URL; "auth-gateway" is the issuer it used before and stays
+    # accepted so tokens minted before that switch keep working until expiry.
+    JWT_ISSUER: str = os.getenv("JWT_ISSUER", "https://auth.nervesparks.com/,auth-gateway")
     JWT_AUDIENCE: str = os.getenv("JWT_AUDIENCE", "auth-gateway-access")
+
+    @property
+    def JWT_ISSUERS(self) -> list[str]:
+        return [issuer.strip() for issuer in self.JWT_ISSUER.split(",") if issuer.strip()]
 
     # --- PostgreSQL Database Settings ---
     DATABASE_URL: str = os.getenv("DATABASE_URL", "")
