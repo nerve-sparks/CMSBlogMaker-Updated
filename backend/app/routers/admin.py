@@ -2,12 +2,14 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, or_
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel
 
 from core.database import get_db
 from core.models import BlogPost, TenantAPIKey, Category, CategoryRequest
 import secrets
 from core.deps import require_admin
+from core.slugs import assign_slug_from_title, set_custom_slug
 from app.models.schemas import BlogCommentIn
 from typing import Optional
 
@@ -74,6 +76,7 @@ async def list_pending_blogs(
         
         items.append({
             "id": str(b.id),
+            "slug": b.slug,
             "title": b.title or meta.get("title", ""),
             "language": meta.get("language", "English"),
             "tone": meta.get("tone", ""),
@@ -114,6 +117,7 @@ async def list_published_blogs(
         
         items.append({
             "id": str(b.id),
+            "slug": b.slug,
             "title": b.title or meta.get("title", ""),
             "language": meta.get("language", "English"),
             "tone": meta.get("tone", ""),
@@ -139,6 +143,8 @@ async def approve_blog(
     
     if not blog: raise HTTPException(status_code=404)
     blog.status = "published"
+    if not blog.slug:
+        assign_slug_from_title(db, blog)
     db.commit()
     return {"ok": True, "status": "published"}
 
@@ -308,6 +314,45 @@ async def admin_set_blog_author(
     blog.author_name = (payload.author_name or "").strip() or None
     db.commit()
     return {"ok": True, "blog_id": blog_id, "author_name": blog.author_name}
+
+
+class BlogSlugIn(BaseModel):
+    slug: Optional[str] = None
+
+
+@router.put("/blogs/{blog_id}/slug", response_model=dict)
+@router.post("/blogs/{blog_id}/slug", response_model=dict)
+async def admin_set_blog_slug(
+    blog_id: str,
+    payload: BlogSlugIn,
+    admin: dict = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """
+    Admin sets the blog's public URL path: /public/blogs/<slug>. Input is
+    normalised ("My Blog!" -> "my-blog"); empty input regenerates it from the
+    title. 409 if another blog in the tenant already uses it.
+    """
+    try:
+        b_id = int(blog_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid ID format.")
+    blog = db.query(BlogPost).filter(
+        BlogPost.id == b_id,
+        BlogPost.tenant_id == admin.get("tenant_id"),
+    ).first()
+
+    if not blog:
+        raise HTTPException(status_code=404, detail="Blog not found.")
+
+    slug = set_custom_slug(db, blog, payload.slug)
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another blog took the same slug between our check and the commit.
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"The URL '{slug}' is already in use.")
+    return {"ok": True, "blog_id": blog_id, "slug": slug}
 
 
 # ─────────────────────────────────────────────

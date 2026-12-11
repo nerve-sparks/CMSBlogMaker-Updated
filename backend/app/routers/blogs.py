@@ -9,12 +9,14 @@ from core.models import TenantAPIKey
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, desc, func
+from sqlalchemy.exc import IntegrityError
 
 from core.deps import get_current_user, require_admin
 from core.database import get_db
 from core.models import BlogPost, ImageAsset
 from app.models.schemas import BlogCreateIn, BlogOut, BlogCommentIn
 from app.services.image_service import upload_bytes_to_gcs
+from core.slugs import assign_slug_from_title
 
 router = APIRouter()
 
@@ -31,6 +33,7 @@ def _map_blog_for_list(b: BlogPost) -> dict:
     
     return {
         "id": str(b.id),
+        "slug": b.slug,
         "title": b.title,
         "language": meta.get("language", "English"),
         "tone": meta.get("tone", ""),
@@ -50,6 +53,7 @@ def _map_blog_detail(b: BlogPost) -> dict:
     content = b.content_blocks or {}
     return {
         "id": str(b.id),
+        "slug": b.slug,
         "owner_id": b.author_id,
         "owner_name": b.author_name,
         "status": b.status,
@@ -81,21 +85,31 @@ async def save_blog(payload: BlogCreateIn, user: dict = Depends(get_current_user
         }
     }
 
-    db_blog = BlogPost(
-        tenant_id=user.get("tenant_id", "default"),
-        author_id=user.get("id"),
-        author_name=user.get("name", ""),
-        title=title,
-        category_name=category_name or None,
-        content_blocks=content_blocks,
-        status="saved"
-    )
-    
-    db.add(db_blog)
-    db.commit()
+    for attempt in range(3):
+        db_blog = BlogPost(
+            tenant_id=user.get("tenant_id", "default"),
+            author_id=user.get("id"),
+            author_name=user.get("name", ""),
+            title=title,
+            category_name=category_name or None,
+            content_blocks=content_blocks,
+            status="saved"
+        )
+        db.add(db_blog)
+        db.flush()  # assigns db_blog.id, which the slug falls back to
+        assign_slug_from_title(db, db_blog)
+        try:
+            db.commit()
+            break
+        except IntegrityError:
+            # A blog with the same title was saved in this tenant at the same
+            # moment and took the slug: start over, which picks the next free one.
+            db.rollback()
+            if attempt == 2:
+                raise
     db.refresh(db_blog)
-    
-    return {"blog_id": str(db_blog.id), "status": "saved"}
+
+    return {"blog_id": str(db_blog.id), "slug": db_blog.slug, "status": "saved"}
 
 @router.get("/blog", response_model=dict)
 async def list_my_blogs(
@@ -351,6 +365,7 @@ async def list_public_blogs(
         
         items.append({
             "id": str(b.id),
+            "slug": b.slug,
             "title": render.get("title", "") or meta.get("title", ""),
             "cover_image_url": cover_url,
             "intro": clean_intro,
@@ -412,6 +427,7 @@ async def list_public_blogs_by_author(
 
         items.append({
             "id": str(b.id),
+            "slug": b.slug,
             "title": render.get("title", "") or meta.get("title", ""),
             "cover_image_url": cover_url,
             "intro": clean_intro,
@@ -424,12 +440,15 @@ async def list_public_blogs_by_author(
     return {"items": items, "page": page, "limit": limit, "total": total}
 
 
-@router.get("/public/blogs/{blog_id}", response_model=dict)
+@router.get("/public/blogs/{blog_ref}", response_model=dict)
 async def get_public_blog(
-    blog_id: str,
+    blog_ref: str,
     authorization: str = Header(None),
     db: Session = Depends(get_db)
 ):
+    """One published blog, by numeric id (/public/blogs/262) or by slug
+    (/public/blogs/ai-observability-how-do-you-monitor-systems). Slugs are
+    never all digits, so the two cannot be confused."""
     if not authorization or not authorization.startswith("Bearer sk_live_"):
         raise HTTPException(status_code=401, detail="Missing or invalid API Key. Format: 'Bearer sk_live_...'")
 
@@ -438,9 +457,10 @@ async def get_public_blog(
     if not db_key:
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid API Key")
 
-    b_id = _parse_id(blog_id)
+    ref = blog_ref.strip()
+    lookup = BlogPost.id == int(ref) if ref.isdigit() else BlogPost.slug == ref.lower()
     b = db.query(BlogPost).filter(
-        BlogPost.id == b_id,
+        lookup,
         BlogPost.tenant_id == db_key.tenant_id,
         BlogPost.status == "published"
     ).first()
@@ -460,6 +480,7 @@ async def get_public_blog(
 
     return {
         "id": str(b.id),
+        "slug": b.slug,
         "title": render.get("title", "") or meta.get("title", ""),
         "cover_image_url": cover_url,
         "author": b.author_name,

@@ -220,6 +220,84 @@ def _generate_openai_image(final_prompt: str, user_prompt: str, payload: dict, o
     }
 
 
+# --- LiteLLM proxy (USE_LITELLM=true) ---
+# When the proxy is on, images go through it with LLM_API_KEY, just like text;
+# GEMINI_API_KEY / OPENAI_API_KEY are then not used for images at all.
+# If the configured Gemini image model fails, this one is tried next.
+LITELLM_FALLBACK_IMAGE_MODEL = "gemini/gemini-2.5-flash-image"
+
+
+def _litellm_image_model(image_model: str) -> str:
+    """Proxy model id for the user's choice: "openai" -> gpt-image-1, anything
+    else -> GEMINI_IMAGE_MODEL ("models/gemini-3.1-flash-image" -> "gemini/gemini-3.1-flash-image")."""
+    if image_model == "openai":
+        return "gpt-image-1"
+    name = (settings.GEMINI_IMAGE_MODEL or "gemini-3.1-flash-image").removeprefix("models/")
+    return name if "/" in name else f"gemini/{name}"
+
+
+def _generate_litellm_image(final_prompt: str, user_prompt: str, payload: dict, model: str,
+                            on_stage=None, fallback: bool = False) -> dict:
+    """Generate an image through the LiteLLM proxy and upload it to GCS."""
+    from app.services.gemini_service import _get_litellm_client
+
+    _emit(on_stage, "generating", model=model, fallback=fallback)
+
+    aspect_ratio = payload.get("aspect_ratio", "1:1")
+    quality = payload.get("quality", "medium")
+    if model.startswith("gemini/"):
+        # Gemini takes the ratio itself; an OpenAI-style `size` only gets the
+        # nearest ratio (1536x1024 comes back 3:2, not 16:9).
+        options = {"extra_body": {"aspect_ratio": aspect_ratio}}
+    else:
+        options = {"size": _openai_size(aspect_ratio), "quality": quality}
+
+    response = _get_litellm_client().images.generate(model=model, prompt=final_prompt, n=1, **options)
+
+    _emit(on_stage, "uploading")
+    item = response.data[0] if response.data else None
+    if item is not None and getattr(item, "b64_json", None):
+        image_bytes = base64.b64decode(item.b64_json)
+    elif item is not None and getattr(item, "url", None):
+        img_resp = requests.get(item.url, timeout=30)
+        img_resp.raise_for_status()
+        image_bytes = img_resp.content
+    else:
+        raise RuntimeError(f"{model} returned no image.")
+
+    raw_bytes, ext = _prepare_image(image_bytes, None)
+    filename = f"{uuid.uuid4().hex}.{ext}"
+    cloud_url = upload_bytes_to_gcs(raw_bytes, filename, _content_type_from_ext(ext))
+    return {
+        "image_url": cloud_url,
+        "meta": {
+            "aspect_ratio": aspect_ratio,
+            "quality": quality,
+            "primary_color": payload.get("primary_color", ""),
+            "model": model,
+            "prompt": user_prompt,
+        },
+    }
+
+
+def _run_litellm_generation(final_prompt: str, user_prompt: str, payload: dict, on_stage=None) -> dict:
+    model = _litellm_image_model(payload.get("image_model", "gemini"))
+    try:
+        return _generate_litellm_image(final_prompt, user_prompt, payload, model, on_stage)
+    except Exception as e:
+        if model == LITELLM_FALLBACK_IMAGE_MODEL or not model.startswith("gemini/"):
+            raise RuntimeError(f"Image generation via LiteLLM ({model}) failed: {e}")
+        logger.warning(f"LiteLLM image generation with {model} failed: {e}. Falling back to {LITELLM_FALLBACK_IMAGE_MODEL}.")
+        try:
+            return _generate_litellm_image(final_prompt, user_prompt, payload,
+                                           LITELLM_FALLBACK_IMAGE_MODEL, on_stage, fallback=True)
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"Gemini error (via LiteLLM, {model}): {e}. "
+                f"Fallback error ({LITELLM_FALLBACK_IMAGE_MODEL}): {fallback_error}"
+            )
+
+
 async def generate_cover_image(payload: dict, on_stage=None) -> dict:
     """Generate a blog image. `on_stage(stage, info)` (optional) is called from the
     worker thread as each real step starts: preparing -> generating -> uploading."""
@@ -236,6 +314,10 @@ async def generate_cover_image(payload: dict, on_stage=None) -> dict:
     """).strip()
 
     image_model = payload.get("image_model", "gemini")
+
+    # --- LiteLLM proxy: same switch and key as text generation ---
+    if settings.USE_LITELLM:
+        return await asyncio.to_thread(_run_litellm_generation, final_prompt, user_prompt, payload, on_stage)
 
     # --- User explicitly chose OpenAI ---
     if image_model == "openai":

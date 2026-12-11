@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, JSON, Text
+from sqlalchemy import Column, Integer, String, DateTime, JSON, Text, Index
 from sqlalchemy.sql import func
 from core.database import Base
 
@@ -30,6 +30,11 @@ class BlogPost(Base):
     #  Category
     category_name = Column(String, nullable=True, index=True)
 
+    #  Public URL path, e.g. "ai-observability-how-do-you-monitor-systems".
+    # Unique per tenant (see __table_args__); set from the title on create and
+    # editable by admins. Existing databases get it from core/migrations.py.
+    slug = Column(String, nullable=True)
+
     #  Workflow Status
     # Users create 'pending' blogs. Admins approve them to 'published'.
     status = Column(String, default="pending", index=True)
@@ -37,6 +42,10 @@ class BlogPost(Base):
     #  Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    __table_args__ = (
+        Index("uq_blogs_tenant_slug", "tenant_id", "slug", unique=True),
+    )
 
 
 class ImageAsset(Base):

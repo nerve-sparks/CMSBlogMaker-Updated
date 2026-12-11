@@ -92,6 +92,10 @@ class LangfuseSessionMiddleware(BaseHTTPMiddleware):
 # Create the PostgreSQL tables based on our models
 models.Base.metadata.create_all(bind=engine)
 
+# Add columns that create_all cannot add to existing tables (blog slugs)
+from core.migrations import run_startup_migrations
+run_startup_migrations()
+
 # Thread pool configuration
 THREAD_POOL_WORKERS = int(os.getenv("THREAD_POOL_WORKERS", "300"))  # Default to 300 workers
 
